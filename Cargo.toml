@@ -276,6 +276,7 @@ floppy_pcat_stub = { path = "vm/devices/storage/floppy_pcat_stub" }
 floppy_resources = { path = "vm/devices/storage/floppy_resources" }
 ide = { path = "vm/devices/storage/ide" }
 ide_resources = { path = "vm/devices/storage/ide_resources" }
+integrity = { path = "vm/devices/storage/integrity" }
 scsi_buffers = { path = "vm/devices/storage/scsi_buffers" }
 scsi_core = { path = "vm/devices/storage/scsi_core" }
 scsi_defs = { path = "vm/devices/storage/scsi_defs" }

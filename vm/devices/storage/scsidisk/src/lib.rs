@@ -25,6 +25,7 @@ use guestmem::MemoryRead;
 use guestmem::MemoryWrite;
 use guid::Guid;
 use inspect::Inspect;
+use integrity::IntegrityDisk;
 use parking_lot::Mutex;
 use scsi::AdditionalSenseCode;
 use scsi::ScsiOp;
@@ -48,6 +49,7 @@ use std::fmt::Debug;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::vec;
 use thiserror::Error;
 use tracing::Instrument;
 use tracing_helpers::ErrorValueExt;
@@ -115,6 +117,7 @@ pub struct SimpleScsiDisk {
     scsi_parameters: ScsiParameters,
     support_pr: bool,
     last_sector_count: AtomicU64,
+    integrity: Option<IntegrityDisk>,
 }
 
 #[derive(Debug, Clone, Inspect)]
@@ -195,6 +198,9 @@ impl SimpleScsiDisk {
             scsi_parameters.physical_sector_size.trailing_zeros() as u8 - sector_shift;
         let support_pr = disk.pr().is_some();
 
+        // Look for an integrity partition on the disk.
+        let integrity = IntegrityDisk::new(&disk);
+
         SimpleScsiDisk {
             disk,
             sector_shift,
@@ -204,6 +210,7 @@ impl SimpleScsiDisk {
             scsi_parameters,
             support_pr,
             last_sector_count: AtomicU64::new(sector_count),
+            integrity,
         }
     }
 }
@@ -1082,6 +1089,16 @@ impl SimpleScsiDisk {
                                     AdditionalSenseCode::ILLEGAL_COMMAND,
                                 )),
                             },
+                            DiskError::IntegrityError => ScsiResult {
+                                scsi_status: ScsiStatus::CHECK_CONDITION,
+                                srb_status: SrbStatus::ERROR,
+                                tx: 0,
+                                sense_data: Some(scsi::SenseData::new(
+                                    SenseKey::MEDIUM_ERROR,
+                                    AdditionalSenseCode::CRC_OR_ECC_ERROR,
+                                    scsi::SCSI_SENSEQ_LOGICAL_BLOCK_GUARD_CHECK_FAILED,
+                                )),
+                            },
                             DiskError::InvalidInput
                             | DiskError::MemoryAccess(_)
                             | DiskError::ReadOnly => unreachable!(), //handled above
@@ -1169,7 +1186,12 @@ impl SimpleScsiDisk {
                 .read_vectored(&external_data, p.offset)
                 .await
                 .map_err(ScsiError::Disk)?;
-
+            if let Some(integrity) = &self.integrity {
+                integrity
+                    .filter_read(&self.disk, &external_data, p.offset, p.tx)
+                    .await
+                    .map_err(|e| ScsiError::Disk(e))?;
+            }
             p.tx
         } else {
             if self.disk.is_read_only() {

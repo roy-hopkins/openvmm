@@ -1,0 +1,23 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "integrity"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+disk_backend.workspace = true
+scsi_buffers.workspace = true
+guestmem.workspace = true
+guid = { workspace = true, features = ["mesh", "inspect"] }
+futures.workspace = true
+tracing.workspace = true
+zerocopy.workspace = true
+openssl.workspace = true
+
+[dev-dependencies]
+disk_prwrap.workspace = true
+
+[lints]
+workspace = true

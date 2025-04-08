@@ -56,6 +56,9 @@ pub enum DiskError {
     /// The request failed because eject is not supported.
     #[error("unsupported eject")]
     UnsupportedEject,
+    /// An integrity check on the disk failed.
+    #[error("integrity error")]
+    IntegrityError,
 }
 
 /// Failure details for [`DiskError::MediumError`].
