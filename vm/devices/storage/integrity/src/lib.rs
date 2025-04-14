@@ -19,13 +19,7 @@ use std::sync::RwLock;
 use zerocopy::FromBytes;
 
 const INTEGRITY_PARTITION_GUID: Guid = guid::guid!("D3F1B16A-B3E3-4542-AE7B-E4D57F55CCF2");
-
-// For the purposes of a PoC, the integrity check only happens over the EFI system partition
-const EFI_SYSTEM_PARTITION_GUID: Guid = guid::guid!("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
-
 const SECTOR_SIZE: usize = 512;
-const INTEGRITY_ENTRY_SIZE: usize = 32;
-
 #[repr(C)]
 #[derive(FromBytes)]
 struct GptPartitionEntry {
@@ -55,14 +49,24 @@ struct GptHeader {
     partition_array_crc32: u32,
 }
 
+#[repr(C)]
+#[derive(FromBytes)]
+struct IntegrityMetadata {
+    version: u32,
+    block_size: u32,
+    num_data_blocks: u64,
+    hash_algorithm: u32,
+    hash_size_bytes: u32,
+    start_lba: u64,
+    end_lba: u64,
+    root_hash: [u8; 32],
+}
+
 pub struct IntegrityDisk {
     first_lba: u64,
     last_lba: u64,
-
-    efi_sys_first_lba: u64,
-    efi_sys_last_lba: u64,
-
-    digest_lba: RwLock<(u64, Vec<u8>)>,
+    metadata: IntegrityMetadata,
+    current_hash_block: RwLock<(u64, Vec<u8>)>,
 }
 
 impl IntegrityDisk {
@@ -101,7 +105,6 @@ impl IntegrityDisk {
         }
 
         let mut integrity_range: Option<(u64, u64)> = None;
-        let mut efi_sys_range: Option<(u64, u64)> = None;
 
         for i in 0..num_entries {
             let offset = i * partition_entry_size;
@@ -115,25 +118,37 @@ impl IntegrityDisk {
                 );
                 integrity_range = Some((entry.first_lba, entry.last_lba));
             }
-            if entry.partition_type_guid == EFI_SYSTEM_PARTITION_GUID {
-                tracing::info!(
-                    "Found efi system partition: first_lba = {:#x}, last_lba = {:#x}",
-                    entry.first_lba,
-                    entry.last_lba
-                );
-                efi_sys_range = Some((entry.first_lba, entry.last_lba));
-            }
         }
-        if integrity_range.is_none() || efi_sys_range.is_none() {
+        if integrity_range.is_none() {
             tracing::info!("Could not find required partition for integrity checking");
             return None;
         }
+
+        // Read the metadata from the integrity partition
+        if block_on(Self::read_lba(
+            disk,
+            integrity_range.unwrap().0,
+            &mut buffer,
+        ))
+        .is_err()
+        {
+            return None;
+        }
+        let metadata = IntegrityMetadata::read_from_prefix(&buffer[..]).ok()?;
+        let block_size = metadata.0.block_size as usize;
+
+        // Metadata checks - only support sha256 and 512 byte block size for now.
+        if metadata.0.hash_algorithm != 0x1 {
+            tracing::info!("Unsupported integrity partition format");
+            return None;
+        }
+        let current_hash_block = RwLock::new((metadata.0.num_data_blocks, vec![0; block_size]));
+
         Some(Self {
             first_lba: integrity_range.unwrap().0,
             last_lba: integrity_range.unwrap().1,
-            efi_sys_first_lba: efi_sys_range.unwrap().0,
-            efi_sys_last_lba: efi_sys_range.unwrap().1,
-            digest_lba: RwLock::new((0, vec![0; 512])),
+            metadata: metadata.0,
+            current_hash_block,
         })
     }
 
@@ -160,7 +175,7 @@ impl IntegrityDisk {
 
     async fn check_integrity(&self, disk: &Disk, buffer: &[u8], lba: u64) -> io::Result<()> {
         // For the PoC we are only checking the EFI system partition.
-        if (lba < self.efi_sys_first_lba) || (lba > self.efi_sys_last_lba) {
+        if (lba < self.metadata.start_lba) || (lba > self.metadata.end_lba) {
             return Ok(());
         }
         // Calculate the hash of the data in this sector.
@@ -182,30 +197,131 @@ impl IntegrityDisk {
         Ok(())
     }
 
+    fn hash_block_to_lba(&self, hash_block: u64) -> u64 {
+        // The LBA of the hash block
+        let hash_block_lba = self.first_lba
+            + 1
+            + (hash_block * self.metadata.block_size as u64) / SECTOR_SIZE as u64;
+        hash_block_lba
+    }
+
+    async fn validate_current_hash_block(&self, disk: &Disk) -> io::Result<()> {
+        // Number of blocks at the current tree level
+        let mut num_blocks = self.metadata.num_data_blocks;
+        // Index of the block at the current tree level
+        let mut hash_block_index = self.current_hash_block.read().unwrap().0;
+        // First LBA in the integrity partition for the entries for the current tree level
+        let mut tree_level_lba = self.hash_block_to_lba(0);
+        // Calculate the hash of the current block which we are verifying
+        let mut current_hash = hash(
+            MessageDigest::sha256(),
+            &self.current_hash_block.read().unwrap().1,
+        )
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("IntegrityDisk sha256 error: {}", e),
+            )
+        })?;
+
+        while num_blocks > 1 {
+            // Calculate the LBA of the first entry and the number of blocks for the next layer up in the tree
+            tree_level_lba += (num_blocks * self.metadata.block_size as u64) / SECTOR_SIZE as u64;
+            num_blocks = (num_blocks * self.metadata.hash_size_bytes as u64
+                + self.metadata.block_size as u64
+                - 1)
+                / self.metadata.block_size as u64;
+
+            // Find the entry and offset in this tree level
+            let hash_block_offset = (hash_block_index * self.metadata.hash_size_bytes as u64)
+                % self.metadata.block_size as u64;
+            hash_block_index = hash_block_index * self.metadata.hash_size_bytes as u64
+                / self.metadata.block_size as u64;
+
+            // Read the block at this level that contains the hash of the child
+            let mut buffer = vec![0u8; self.metadata.block_size as usize];
+            Self::read_lba(
+                disk,
+                tree_level_lba
+                    + (hash_block_index * self.metadata.block_size as u64) / SECTOR_SIZE as u64,
+                &mut buffer,
+            )
+            .await?;
+
+            // Read the expected digest from the block or the root hash
+            let digest = buffer[hash_block_offset as usize
+                ..hash_block_offset as usize + self.metadata.hash_size_bytes as usize]
+                .to_vec();
+
+            // Check it matches the hash of the child block
+            if digest != *current_hash {
+                tracing::error!(
+                    "Integrity check failed for hash block {:#x}",
+                    hash_block_index
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "Integrity check failed",
+                ));
+            }
+            // Generate the hash of the block at this level for the next time round the loop
+            current_hash = hash(MessageDigest::sha256(), &buffer).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("IntegrityDisk sha256 error: {}", e),
+                )
+            })?;
+        }
+
+        // The hash of the final block should match the root hash
+        if *current_hash != self.metadata.root_hash {
+            tracing::error!("Integrity check failed for root hash");
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "Integrity check failed",
+            ));
+        }
+
+        Ok(())
+    }
+
     async fn get_expected_digest(&self, disk: &Disk, lba: u64) -> io::Result<Vec<u8>> {
-        // For the PoC we are only checking the EFI system partition.
-        if (lba < self.efi_sys_first_lba) || (lba > self.efi_sys_last_lba) {
+        if (lba < self.metadata.start_lba) || (lba > self.metadata.end_lba) {
             panic!("IntegrityDisk::get_expected_digest called with invalid LBA");
         }
-        // Ensure we have the integrity sector containing the requested LBA in our buffer
-        let hashes_per_lba = SECTOR_SIZE / INTEGRITY_ENTRY_SIZE;
-        let integrity_lba = (lba - self.efi_sys_first_lba) / hashes_per_lba as u64 + self.first_lba;
-        let integrity_offset =
-            ((lba - self.efi_sys_first_lba) % hashes_per_lba as u64) * INTEGRITY_ENTRY_SIZE as u64;
+        // Index of the hash into the leaf hash array
+        let hash_index = lba - self.metadata.start_lba;
+        // The index of the block containing the hash index
+        let hash_block =
+            (hash_index * self.metadata.hash_size_bytes as u64) / self.metadata.block_size as u64;
 
-        if self.digest_lba.read().unwrap().0 != integrity_lba {
-            //tracing::info!("Reading integrity sector {:#x}", integrity_lba);
-            if integrity_lba > self.last_lba {
+        // Ensure we have the integrity block containing the requested LBA in our buffer
+        if self.current_hash_block.read().unwrap().0 != hash_block {
+            /*tracing::info!(
+                "Reading integrity block {:#x}, size {:#x}, offset from start lba {:#x}",
+                hash_block,
+                self.metadata.block_size,
+                self.hash_block_to_lba(hash_block) - self.first_lba
+            );*/
+            let hash_block_lba = self.hash_block_to_lba(hash_block);
+            if hash_block_lba > self.last_lba {
                 panic!("IntegrityDisk::get_expected_digest called with invalid LBA");
             }
             // Read the integrity sector from the disk.
-            let mut buffer = vec![0u8; SECTOR_SIZE];
-            Self::read_lba(disk, integrity_lba, &mut buffer).await?;
-            *self.digest_lba.write().unwrap() = (integrity_lba, buffer);
+            let mut buffer = vec![0u8; self.metadata.block_size as usize];
+            Self::read_lba(disk, hash_block_lba, &mut buffer).await?;
+            *self.current_hash_block.write().unwrap() = (hash_block, buffer);
+
+            // Validate the integrity block with the root hash
+            self.validate_current_hash_block(disk).await?;
         }
         // Extract the 32 bytes of the hash from the integrity sector.
-        let digest = &self.digest_lba.read().unwrap().1
-            [integrity_offset as usize..integrity_offset as usize + INTEGRITY_ENTRY_SIZE];
+        let hash_block_offset =
+            (hash_index * self.metadata.hash_size_bytes as u64) % self.metadata.block_size as u64;
+
+        //tracing::info!("Hash is at offset {:#x}", hash_block_offset);
+        let digest = &self.current_hash_block.read().unwrap().1[hash_block_offset as usize
+            ..hash_block_offset as usize + self.metadata.hash_size_bytes as usize];
         Ok(digest.to_vec())
     }
 
@@ -216,13 +332,13 @@ impl IntegrityDisk {
         lba: u64,
         size: usize,
     ) -> Result<(), DiskError> {
-        if (size % SECTOR_SIZE) != 0 {
+        if (size % SECTOR_SIZE as usize) != 0 {
             return Err(DiskError::InvalidInput);
         }
-        // Read the buffer a sector at a time
+        // Read the buffer a block at a time
         let mut filter_buffer = vec![0; SECTOR_SIZE];
-        for offs in (0..size).step_by(SECTOR_SIZE) {
-            let sector = buffers.subrange(offs, 0x200);
+        for offs in (0..size).step_by(SECTOR_SIZE as usize) {
+            let sector = buffers.subrange(offs, SECTOR_SIZE as usize);
             let mut reader = sector.reader();
             reader.read(&mut filter_buffer).expect("Failed to read");
 
