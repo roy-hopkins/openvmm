@@ -1182,26 +1182,39 @@ impl SimpleScsiDisk {
         let external_data = external_data.subrange(0, p.tx);
 
         Ok(if is_read {
-            self.disk
-                .read_vectored(&external_data, p.offset)
-                .await
-                .map_err(ScsiError::Disk)?;
             if let Some(integrity) = &self.integrity {
                 integrity
                     .filter_read(&self.disk, &external_data, p.offset, p.tx)
                     .await
                     .map_err(|e| ScsiError::Disk(e))?;
+            } else {
+                self.disk
+                    .read_vectored(&external_data, p.offset)
+                    .await
+                    .map_err(ScsiError::Disk)?;
             }
             p.tx
         } else {
             if self.disk.is_read_only() {
                 return Err(ScsiError::WriteProtected);
             }
-
-            self.disk
-                .write_vectored(&external_data, p.offset, p.fua)
-                .await
-                .map_err(ScsiError::Disk)?;
+            if let Some(integrity) = &self.integrity {
+                let need_write = integrity
+                    .filter_write(&self.disk, &external_data, p.offset, p.fua)
+                    .await
+                    .map_err(|e| ScsiError::Disk(e))?;
+                if need_write {
+                    self.disk
+                        .write_vectored(&external_data, p.offset, p.fua)
+                        .await
+                        .map_err(ScsiError::Disk)?;
+                }
+            } else {
+                self.disk
+                    .write_vectored(&external_data, p.offset, p.fua)
+                    .await
+                    .map_err(ScsiError::Disk)?;
+            }
 
             p.tx
         })
