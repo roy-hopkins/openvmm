@@ -15,6 +15,7 @@ futures.workspace = true
 tracing.workspace = true
 zerocopy.workspace = true
 openssl.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
 disk_prwrap.workspace = true

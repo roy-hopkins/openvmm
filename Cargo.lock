@@ -3515,6 +3515,7 @@ dependencies = [
  "guestmem",
  "guid",
  "openssl",
+ "parking_lot",
  "scsi_buffers",
  "tracing",
  "zerocopy 0.8.23",
