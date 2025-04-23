@@ -16,6 +16,8 @@ tracing.workspace = true
 zerocopy.workspace = true
 openssl.workspace = true
 parking_lot.workspace = true
+block_crypto.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 disk_prwrap.workspace = true

@@ -4,6 +4,7 @@
 #![expect(missing_docs)]
 #![forbid(unsafe_code)]
 
+use block_crypto::XtsAes256;
 use disk_backend::Disk;
 use disk_backend::DiskError;
 use futures::executor::block_on;
@@ -20,6 +21,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::RwLock;
 use zerocopy::FromBytes;
+
 struct BlockCacheEntry {
     lba: u64,
     dirty: bool,
@@ -269,6 +271,8 @@ pub struct IntegrityDisk {
     /// The in-memory crypt list that tracks which sectors have been written to the
     /// mirror region. Each bit represents a sector.
     crypt_list: RwLock<Vec<u8>>,
+    /// The cipher used to encrypt the sectors in the mirror region.
+    cipher: XtsAes256,
 }
 
 impl IntegrityDisk {
@@ -371,6 +375,13 @@ impl IntegrityDisk {
         tracing::info!("Reserving crypt list of size {:#x} bytes", crypt_list_size);
         let crypt_list = RwLock::new(vec![0u8; crypt_list_size]);
 
+        // Create an ephemeral key and cipher for the mirror region.
+        let mut key = [0u8; 64];
+        getrandom::fill(&mut key).unwrap();
+        let cipher = XtsAes256::new(&key, SECTOR_SIZE as u32)
+            .map_err(|_| DiskError::IntegrityError)
+            .expect("IntegrityDisk cipher creation failed");
+
         Some(Self {
             integrity_partition: PartitionRange {
                 first_lba: integrity_range.unwrap().0,
@@ -380,6 +391,7 @@ impl IntegrityDisk {
             mirror_range,
             mirror_integrity_range,
             crypt_list,
+            cipher,
         })
     }
 
@@ -440,11 +452,9 @@ impl IntegrityDisk {
                 tracing::error!("Integrity check failed for sector {:#x}", lba);
             } else {
                 tracing::error!(
-                    "Integrity check failed for encrypted sector {:#x} = {:#x}, sector_digest {:#x?}, expected_digest {:#x?}",
+                    "Integrity check failed for encrypted sector {:#x} = {:#x}",
                     lba,
                     lba - self.mirror_range.first_lba + self.metadata.first_lba,
-                    sector_digest,
-                    expected_digest
                 );
             }
             return Err(io::Error::new(
@@ -699,18 +709,20 @@ impl IntegrityDisk {
     ) -> Result<(), DiskError> {
         // The caller has ensured that either all no sectors are encrypted or all sectors are encrypted.
         let source_lba = self.get_filtered_lba(lba);
-        /*
-                if encrypted {
-                    tracing::info!(
-                        "Reading encrypted sector LBA {:#x} from {:#x}",
-                        lba,
-                        source_lba
-                    );
-                }
-        */
         disk.read_vectored(buffers, source_lba)
             .await
             .map_err(|_| DiskError::IntegrityError)?;
+
+        // Prepare the encryption context if required
+        let mut ctx = if encrypted {
+            Some(
+                self.cipher
+                    .decrypt()
+                    .map_err(|_| DiskError::IntegrityError)?,
+            )
+        } else {
+            None
+        };
 
         // Read the buffer a block at a time
         let mut filter_buffer = vec![0; SECTOR_SIZE];
@@ -719,7 +731,8 @@ impl IntegrityDisk {
             let mut reader = sector.reader();
             reader.read(&mut filter_buffer).expect("Failed to read");
 
-            // Check the integrity of the sector
+            // Check the integrity of the sector. This must be calculated on the
+            // encrypted data for encrypted sectors.
             self.check_integrity(
                 disk,
                 &filter_buffer,
@@ -728,6 +741,19 @@ impl IntegrityDisk {
             )
             .await
             .map_err(|_| DiskError::IntegrityError)?;
+
+            // If this is the encrypted region then decrypt the data
+            if encrypted {
+                let mut writer = sector.writer();
+                ctx.as_mut()
+                    .unwrap()
+                    .cipher(
+                        (lba as usize + (offs / SECTOR_SIZE)) as u128,
+                        &mut filter_buffer,
+                    )
+                    .map_err(|_| DiskError::IntegrityError)?;
+                writer.write(&filter_buffer).expect("Failed to write");
+            }
         }
         Ok(())
     }
@@ -796,15 +822,38 @@ impl IntegrityDisk {
             self.crypt_list.write().unwrap()[crypt_list_index as usize] |= 1 << crypt_list_bit;
         }
 
+        // This code is copied from disk_crypt/src/lib.rs write_vectored()
+        let mut mem = GuestMemory::allocate(buffers.len());
+        let buf = mem.inner_buf_mut().unwrap();
+        let staged = OwnedRequestBuffers::linear(0, buffers.len(), true);
+
+        // Encrypt the data a sector at a time.
+        let mut ctx = self
+            .cipher
+            .encrypt()
+            .map_err(|_| DiskError::IntegrityError)?;
+        let mut reader = buffers.reader();
+        let mut offset = 0;
+        let mut tweak = lba;
+        while offset < buffers.len() {
+            let this_buf = &mut buf[offset..][..SECTOR_SIZE];
+            reader.read(this_buf)?;
+            ctx.cipher(tweak.into(), this_buf)
+                .map_err(|_| DiskError::IntegrityError)?;
+            offset += SECTOR_SIZE;
+            tweak += 1;
+        }
+
         let dest_lba = lba - self.metadata.first_lba + self.mirror_range.first_lba;
-        disk.write_vectored(buffers, dest_lba, fua)
+        let encrypted_buffers = &staged.buffer(&mem);
+        disk.write_vectored(encrypted_buffers, dest_lba, fua)
             .await
             .map_err(|_| DiskError::IntegrityError)?;
 
         // Update the expected hash for each of the written sectors.
         for i in 0..num_sectors {
             let mut digest_buffer = vec![0; SECTOR_SIZE];
-            let sector = buffers.subrange(i * SECTOR_SIZE, SECTOR_SIZE as usize);
+            let sector = encrypted_buffers.subrange(i * SECTOR_SIZE, SECTOR_SIZE as usize);
             let mut reader = sector.reader();
             reader.read(&mut digest_buffer).expect("Failed to read");
 

@@ -3509,9 +3509,11 @@ dependencies = [
 name = "integrity"
 version = "0.0.0"
 dependencies = [
+ "block_crypto",
  "disk_backend",
  "disk_prwrap",
  "futures",
+ "getrandom 0.3.1",
  "guestmem",
  "guid",
  "openssl",
