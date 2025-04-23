@@ -46,7 +46,12 @@ impl BlockCache {
         block_cache.block_size = block_size;
     }
 
-    async fn fetch(disk: &Disk, lba: u64, buffer: &mut [u8]) -> io::Result<bool> {
+    async fn fetch(
+        disk: &Disk,
+        integrity: &IntegrityDisk,
+        lba: u64,
+        buffer: &mut [u8],
+    ) -> io::Result<bool> {
         if let Some(entry) = BLOCK_CACHE
             .lock()
             .cache
@@ -57,7 +62,7 @@ impl BlockCache {
             return Ok(entry.verified);
         }
         // If not found in cache, read from disk
-        Self::read_lba(disk, lba, buffer).await?;
+        Self::read_lba(disk, integrity, lba, buffer).await?;
         {
             let mut lock = BLOCK_CACHE.lock();
             // Add to cache
@@ -70,12 +75,12 @@ impl BlockCache {
 
             lock.cache.push_back(new_entry);
         }
-        Self::flush(disk).await?;
+        Self::flush(disk, integrity).await?;
 
         Ok(false)
     }
 
-    async fn flush(disk: &Disk) -> io::Result<()> {
+    async fn flush(disk: &Disk, integrity: &IntegrityDisk) -> io::Result<()> {
         let mut to_write: Vec<BlockCacheEntry> = Vec::new();
 
         {
@@ -92,12 +97,18 @@ impl BlockCache {
 
         for entry in to_write {
             // Write the dirty blocks back to disk
-            Self::write_lba(disk, entry.lba, &entry.buffer, false).await?;
+            Self::write_lba(disk, integrity, entry.lba, &entry.buffer, false).await?;
         }
         Ok(())
     }
 
-    async fn amend(disk: &Disk, lba: u64, offs: usize, buffer: &[u8]) -> io::Result<()> {
+    async fn amend(
+        disk: &Disk,
+        integrity: &IntegrityDisk,
+        lba: u64,
+        offs: usize,
+        buffer: &[u8],
+    ) -> io::Result<()> {
         let block_size = {
             let mut lock = BLOCK_CACHE.lock();
             if let Some(entry) = lock.cache.iter_mut().find(|entry| entry.lba == lba) {
@@ -114,7 +125,7 @@ impl BlockCache {
         // when the lock is held again to make sure another thread hasn't
         // populated the cache in the meantime.
         let mut block = vec![0; block_size];
-        Self::read_lba(disk, lba, &mut block).await?;
+        Self::read_lba(disk, integrity, lba, &mut block).await?;
 
         {
             let mut lock = BLOCK_CACHE.lock();
@@ -140,7 +151,7 @@ impl BlockCache {
             };
             lock.cache.push_back(new_entry);
         }
-        Self::flush(disk).await?;
+        Self::flush(disk, integrity).await?;
         Ok(())
     }
 
@@ -153,40 +164,103 @@ impl BlockCache {
         };
     }
 
-    async fn read_lba(disk: &Disk, lba: u64, buffer: &mut [u8]) -> io::Result<()> {
+    async fn read_lba(
+        disk: &Disk,
+        integrity: &IntegrityDisk,
+        lba: u64,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
         // Need to read the hash from the disk.
         let guest_mem = GuestMemory::allocate(buffer.len());
         let read_buffers = OwnedRequestBuffers::linear(0, buffer.len() as usize, true);
         let binding = read_buffers.buffer(&guest_mem);
 
-        let result = disk.read_vectored(&binding, lba).await;
+        disk.read_vectored(&binding, lba)
+            .await
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("IntegrityDisk read error: {}", e),
+                )
+            })
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("IntegrityDisk read error: {}", e),
+                )
+            })?;
         guest_mem.read_at(0, buffer).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::Other,
                 format!("IntegrityDisk read error: {}", e),
             )
         })?;
-        result.map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("IntegrityDisk read error: {}", e),
-            )
-        })
+
+        // See if this LBA is within the encrypted mirror range. If so, we need to
+        // decrypt the data.
+        if (lba >= integrity.mirror_integrity_range.first_lba)
+            && (lba <= integrity.mirror_integrity_range.last_lba)
+        {
+            let mut ctx = integrity.cipher.decrypt().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("IntegrityDisk read error: {}", e),
+                )
+            })?;
+            ctx.cipher(lba as u128, buffer).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("IntegrityDisk read error: {}", e),
+                )
+            })?;
+        }
+
+        Ok(())
     }
 
-    async fn write_lba(disk: &Disk, lba: u64, buffer: &[u8], fua: bool) -> io::Result<()> {
-        // Need to read the hash from the disk.
+    async fn write_lba(
+        disk: &Disk,
+        integrity: &IntegrityDisk,
+        lba: u64,
+        buffer: &[u8],
+        fua: bool,
+    ) -> io::Result<()> {
         let guest_mem = GuestMemory::allocate(buffer.len());
         let write_buffers = OwnedRequestBuffers::linear(0, buffer.len() as usize, true);
         let binding = write_buffers.buffer(&guest_mem);
 
-        // Copy our buffer into the binding
-        binding.writer().write(buffer).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("IntegrityDisk write error: {}", e),
-            )
-        })?;
+        // See if this LBA is within the encrypted mirror range. If so, we need to
+        // encrypt the data before writing it to the disk.
+        if (lba >= integrity.mirror_integrity_range.first_lba)
+            && (lba <= integrity.mirror_integrity_range.last_lba)
+        {
+            let mut write_buffer = buffer.to_vec();
+            let mut ctx = integrity.cipher.encrypt().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("IntegrityDisk read error: {}", e),
+                )
+            })?;
+            ctx.cipher(lba as u128, &mut write_buffer).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("IntegrityDisk read error: {}", e),
+                )
+            })?;
+            binding.writer().write(&write_buffer).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("IntegrityDisk write error: {}", e),
+                )
+            })?;
+        } else {
+            binding.writer().write(buffer).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("IntegrityDisk write error: {}", e),
+                )
+            })?;
+        }
 
         disk.write_vectored(&binding, lba, fua).await.map_err(|e| {
             io::Error::new(
@@ -489,7 +563,7 @@ impl IntegrityDisk {
         // Calculate the hash of the block which we are verifying
         let mut buffer = vec![0u8; self.metadata.block_size as usize];
         let hash_block_lba = self.hash_block_to_lba(hash_block_index, false);
-        if BlockCache::fetch(disk, hash_block_lba, &mut buffer).await? {
+        if BlockCache::fetch(disk, self, hash_block_lba, &mut buffer).await? {
             // Already verified
             return Ok(());
         }
@@ -518,6 +592,7 @@ impl IntegrityDisk {
             // Read the block at this level that contains the hash of the child
             if BlockCache::fetch(
                 disk,
+                self,
                 tree_level_lba
                     + (tree_hash_block_index * self.metadata.block_size as u64)
                         / SECTOR_SIZE as u64,
@@ -606,7 +681,7 @@ impl IntegrityDisk {
         }
         // Read the integrity sector from the block cache.
         let mut buffer = vec![0u8; self.metadata.block_size as usize];
-        BlockCache::fetch(disk, hash_block_lba, &mut buffer).await?;
+        BlockCache::fetch(disk, self, hash_block_lba, &mut buffer).await?;
 
         // Validate the integrity block with the root hash
         self.validate_hash_block(disk, hash_block).await?;
@@ -643,7 +718,7 @@ impl IntegrityDisk {
         }
         // Read the integrity sector from the block cache
         let mut buffer = vec![0u8; self.metadata.block_size as usize];
-        BlockCache::fetch(disk, hash_block_lba, &mut buffer).await?;
+        BlockCache::fetch(disk, self, hash_block_lba, &mut buffer).await?;
 
         // Decrypt the hash block
         // TODO
@@ -731,17 +806,6 @@ impl IntegrityDisk {
             let mut reader = sector.reader();
             reader.read(&mut filter_buffer).expect("Failed to read");
 
-            // Check the integrity of the sector. This must be calculated on the
-            // encrypted data for encrypted sectors.
-            self.check_integrity(
-                disk,
-                &filter_buffer,
-                source_lba + offs as u64 / SECTOR_SIZE as u64,
-                encrypted,
-            )
-            .await
-            .map_err(|_| DiskError::IntegrityError)?;
-
             // If this is the encrypted region then decrypt the data
             if encrypted {
                 let mut writer = sector.writer();
@@ -753,6 +817,17 @@ impl IntegrityDisk {
                     )
                     .map_err(|_| DiskError::IntegrityError)?;
                 writer.write(&filter_buffer).expect("Failed to write");
+
+                // Check the integrity of the sector. This must be calculated on the
+                // plaintext data for encrypted sectors.
+                self.check_integrity(
+                    disk,
+                    &filter_buffer,
+                    source_lba + offs as u64 / SECTOR_SIZE as u64,
+                    encrypted,
+                )
+                .await
+                .map_err(|_| DiskError::IntegrityError)?;
             }
         }
         Ok(())
@@ -845,15 +920,14 @@ impl IntegrityDisk {
         }
 
         let dest_lba = lba - self.metadata.first_lba + self.mirror_range.first_lba;
-        let encrypted_buffers = &staged.buffer(&mem);
-        disk.write_vectored(encrypted_buffers, dest_lba, fua)
+        disk.write_vectored(&staged.buffer(&mem), dest_lba, fua)
             .await
             .map_err(|_| DiskError::IntegrityError)?;
 
         // Update the expected hash for each of the written sectors.
         for i in 0..num_sectors {
             let mut digest_buffer = vec![0; SECTOR_SIZE];
-            let sector = encrypted_buffers.subrange(i * SECTOR_SIZE, SECTOR_SIZE as usize);
+            let sector = buffers.subrange(i * SECTOR_SIZE, SECTOR_SIZE as usize);
             let mut reader = sector.reader();
             reader.read(&mut digest_buffer).expect("Failed to read");
 
@@ -872,6 +946,7 @@ impl IntegrityDisk {
 
             BlockCache::amend(
                 disk,
+                self,
                 hash_block_lba,
                 hash_block_offset as usize,
                 &sector_digest,
