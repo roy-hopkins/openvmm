@@ -41,7 +41,7 @@ pub struct ResolveScsiDeviceHandleParams<'a> {
 ///
 /// This was chosen by running `cargo test --package scsidisk --lib -- --exact --nocapture` and looking at the required
 /// size that was given in the failure message
-pub const ASYNC_SCSI_DISK_STACK_SIZE: usize = 1256 + 336 + 472 + 500;
+pub const ASYNC_SCSI_DISK_STACK_SIZE: usize = 1256 + 336 + 472 + 640;
 
 /// Trait for issuing SCSI device requests.
 pub trait AsyncScsiDisk: Send + Sync + Inspect + ScsiSaveRestore {

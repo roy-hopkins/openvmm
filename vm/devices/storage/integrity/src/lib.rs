@@ -23,6 +23,7 @@ use zerocopy::FromBytes;
 struct BlockCacheEntry {
     lba: u64,
     dirty: bool,
+    verified: bool,
     buffer: Vec<u8>,
 }
 struct BlockCache {
@@ -43,7 +44,7 @@ impl BlockCache {
         block_cache.block_size = block_size;
     }
 
-    async fn fetch(disk: &Disk, lba: u64, buffer: &mut [u8]) -> io::Result<()> {
+    async fn fetch(disk: &Disk, lba: u64, buffer: &mut [u8]) -> io::Result<bool> {
         if let Some(entry) = BLOCK_CACHE
             .lock()
             .cache
@@ -51,7 +52,7 @@ impl BlockCache {
             .find(|entry| entry.lba == lba)
         {
             buffer.copy_from_slice(&entry.buffer);
-            return Ok(());
+            return Ok(entry.verified);
         }
         // If not found in cache, read from disk
         Self::read_lba(disk, lba, buffer).await?;
@@ -61,6 +62,7 @@ impl BlockCache {
             let new_entry = BlockCacheEntry {
                 lba,
                 dirty: false,
+                verified: false,
                 buffer: buffer.to_vec(),
             };
 
@@ -68,7 +70,7 @@ impl BlockCache {
         }
         Self::flush(disk).await?;
 
-        Ok(())
+        Ok(false)
     }
 
     async fn flush(disk: &Disk) -> io::Result<()> {
@@ -131,12 +133,22 @@ impl BlockCache {
             let new_entry = BlockCacheEntry {
                 lba,
                 dirty: true,
+                verified: false,
                 buffer: block.to_vec(),
             };
             lock.cache.push_back(new_entry);
         }
         Self::flush(disk).await?;
         Ok(())
+    }
+
+    fn set_verified(lba: u64) {
+        {
+            let mut lock = BLOCK_CACHE.lock();
+            if let Some(entry) = lock.cache.iter_mut().find(|entry| entry.lba == lba) {
+                entry.verified = true;
+            }
+        };
     }
 
     async fn read_lba(disk: &Disk, lba: u64, buffer: &mut [u8]) -> io::Result<()> {
@@ -307,7 +319,8 @@ impl IntegrityDisk {
         let block_size = metadata.0.block_size as usize;
 
         // Initialize the block cache
-        let cache_size = 1024 * 1024 / block_size; // 1MB cache
+        //let cache_size = (1 * 1024 * 1024) / block_size;
+        let cache_size = (1 * 128 * 1024) / block_size;
         BlockCache::initialize(cache_size, block_size);
 
         // Metadata checks - only support sha256 and 512 byte block size for now.
@@ -409,12 +422,10 @@ impl IntegrityDisk {
                     expected_digest
                 );
             }
-            /*
             return Err(io::Error::new(
                 io::ErrorKind::Other,
                 "Integrity check failed",
             ));
-            */
         }
         Ok(())
     }
@@ -432,84 +443,96 @@ impl IntegrityDisk {
         hash_block_lba
     }
 
-    async fn validate_current_hash_block(&self, disk: &Disk) -> io::Result<()> {
-        /*
-                // Number of blocks at the current tree level
-                let mut num_blocks = self.metadata.num_data_blocks;
-                // Index of the block at the current tree level
-                let mut hash_block_index = self.current_hash_block.read().unwrap().0;
-                // First LBA in the integrity partition for the entries for the current tree level
-                let mut tree_level_lba = self.hash_block_to_lba(0, false);
-                // Calculate the hash of the current block which we are verifying
-                let mut current_hash = hash(
-                    MessageDigest::sha256(),
-                    &self.current_hash_block.read().unwrap().1,
+    async fn validate_hash_block(&self, disk: &Disk, hash_block_index: u64) -> io::Result<()> {
+        // Number of blocks at the current tree level
+        let mut num_blocks = self.metadata.num_data_blocks;
+        // First LBA in the integrity partition for the entries for the current tree level
+        let mut tree_level_lba = self.hash_block_to_lba(0, false);
+        let mut tree_hash_block_index = hash_block_index;
+        let mut verified: Vec<u64> = vec![];
+
+        // Calculate the hash of the block which we are verifying
+        let mut buffer = vec![0u8; self.metadata.block_size as usize];
+        let hash_block_lba = self.hash_block_to_lba(hash_block_index, false);
+        if BlockCache::fetch(disk, hash_block_lba, &mut buffer).await? {
+            // Already verified
+            return Ok(());
+        }
+        let mut current_hash = hash(MessageDigest::sha256(), &buffer).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("IntegrityDisk sha256 error: {}", e),
+            )
+        })?;
+        verified.push(hash_block_lba);
+
+        while num_blocks > 1 {
+            // Calculate the LBA of the first entry and the number of blocks for the next layer up in the tree
+            tree_level_lba += (num_blocks * self.metadata.block_size as u64) / SECTOR_SIZE as u64;
+            num_blocks = (num_blocks * self.metadata.hash_size_bytes as u64
+                + self.metadata.block_size as u64
+                - 1)
+                / self.metadata.block_size as u64;
+
+            // Find the entry and offset in this tree level
+            let hash_block_offset = (tree_hash_block_index * self.metadata.hash_size_bytes as u64)
+                % self.metadata.block_size as u64;
+            tree_hash_block_index = tree_hash_block_index * self.metadata.hash_size_bytes as u64
+                / self.metadata.block_size as u64;
+
+            // Read the block at this level that contains the hash of the child
+            if BlockCache::fetch(
+                disk,
+                tree_level_lba
+                    + (tree_hash_block_index * self.metadata.block_size as u64)
+                        / SECTOR_SIZE as u64,
+                &mut buffer,
+            )
+            .await?
+            {
+                // Already verified
+                return Ok(());
+            }
+            verified.push(tree_level_lba);
+
+            // Read the expected digest from the block or the root hash
+            let digest = buffer[hash_block_offset as usize
+                ..hash_block_offset as usize + self.metadata.hash_size_bytes as usize]
+                .to_vec();
+
+            // Check it matches the hash of the child block
+            if digest != *current_hash {
+                tracing::error!(
+                    "Integrity check failed for hash block {:#x}",
+                    tree_hash_block_index
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "Integrity check failed",
+                ));
+            }
+            // Generate the hash of the block at this level for the next time round the loop
+            current_hash = hash(MessageDigest::sha256(), &buffer).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("IntegrityDisk sha256 error: {}", e),
                 )
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("IntegrityDisk sha256 error: {}", e),
-                    )
-                })?;
+            })?;
+        }
 
-                while num_blocks > 1 {
-                    // Calculate the LBA of the first entry and the number of blocks for the next layer up in the tree
-                    tree_level_lba += (num_blocks * self.metadata.block_size as u64) / SECTOR_SIZE as u64;
-                    num_blocks = (num_blocks * self.metadata.hash_size_bytes as u64
-                        + self.metadata.block_size as u64
-                        - 1)
-                        / self.metadata.block_size as u64;
-
-                    // Find the entry and offset in this tree level
-                    let hash_block_offset = (hash_block_index * self.metadata.hash_size_bytes as u64)
-                        % self.metadata.block_size as u64;
-                    hash_block_index = hash_block_index * self.metadata.hash_size_bytes as u64
-                        / self.metadata.block_size as u64;
-
-                    // Read the block at this level that contains the hash of the child
-                    let mut buffer = vec![0u8; self.metadata.block_size as usize];
-                    Self::read_lba(
-                        disk,
-                        tree_level_lba
-                            + (hash_block_index * self.metadata.block_size as u64) / SECTOR_SIZE as u64,
-                        &mut buffer,
-                    )
-                    .await?;
-
-                    // Read the expected digest from the block or the root hash
-                    let digest = buffer[hash_block_offset as usize
-                        ..hash_block_offset as usize + self.metadata.hash_size_bytes as usize]
-                        .to_vec();
-
-                    // Check it matches the hash of the child block
-                    if digest != *current_hash {
-                        tracing::error!(
-                            "Integrity check failed for hash block {:#x}",
-                            hash_block_index
-                        );
-                        return Err(io::Error::new(
-                            io::ErrorKind::Other,
-                            "Integrity check failed",
-                        ));
-                    }
-                    // Generate the hash of the block at this level for the next time round the loop
-                    current_hash = hash(MessageDigest::sha256(), &buffer).map_err(|e| {
-                        io::Error::new(
-                            io::ErrorKind::Other,
-                            format!("IntegrityDisk sha256 error: {}", e),
-                        )
-                    })?;
-                }
-
-                // The hash of the final block should match the root hash
-                if *current_hash != self.metadata.root_hash {
-                    tracing::error!("Integrity check failed for root hash");
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        "Integrity check failed",
-                    ));
-                }
-        */
+        // The hash of the final block should match the root hash
+        if *current_hash != self.metadata.root_hash {
+            tracing::error!("Integrity check failed for root hash");
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "Integrity check failed",
+            ));
+        } else {
+            // Mark the blocks as verified to avoid re-verifying them.
+            for lba in verified {
+                BlockCache::set_verified(lba);
+            }
+        }
         Ok(())
     }
 
@@ -551,7 +574,7 @@ impl IntegrityDisk {
         BlockCache::fetch(disk, hash_block_lba, &mut buffer).await?;
 
         // Validate the integrity block with the root hash
-        //self.validate_current_hash_block(disk).await?;
+        self.validate_hash_block(disk, hash_block).await?;
 
         // Extract the 32 bytes of the hash from the integrity sector.
         let hash_block_offset =
