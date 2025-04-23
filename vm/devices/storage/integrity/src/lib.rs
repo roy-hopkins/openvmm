@@ -229,24 +229,45 @@ struct GptHeader {
 #[repr(C)]
 #[derive(FromBytes)]
 struct IntegrityMetadata {
+    /// The version of the integrity metadata structure. This should be 1.
     version: u32,
+    /// The size of an integrity block. The leaf hashes are always per-sector (512 bytes)
+    /// but the higher layers of the merkle tree are grouped into blocks of this size.
+    /// The values is in bytes.
     block_size: u32,
+    /// The number of blocks that contain all the leaf hashes. The next layer of the tree
+    /// immediately follows the leaf hashes at an offset of num_data_blocks * block_size.
     num_data_blocks: u64,
+    /// The hashing algorithm used at all levels of the tree. Currently only SHA256 is supported.
     hash_algorithm: u32,
+    // The size of the hash in bytes. Currently only SHA256 is supported so the hash size is 32 bytes.
     hash_size_bytes: u32,
-    start_lba: u64,
-    end_lba: u64,
+    /// The first LBA of the area that is integrity protected.
+    first_lba: u64,
+    /// The last LBA of the area that is integrity protected.
+    last_lba: u64,
+    /// The root hash of the integrity tree.
     root_hash: [u8; 32],
 }
 
-pub struct IntegrityDisk {
+pub struct PartitionRange {
     first_lba: u64,
     last_lba: u64,
+}
+
+pub struct IntegrityDisk {
+    /// The LBA range of the integrity partition which contains the metadata and
+    /// the integrity tree.
+    integrity_partition: PartitionRange,
     metadata: IntegrityMetadata,
-    eow_scratch_first_lba: u64,
-    eow_scratch_last_lba: u64,
-    eow_integrity_first_lba: u64,
-    eow_integrity_last_lba: u64,
+    /// The LBA range of the mirror of the integrity protected area. This will contain
+    /// redirected sectors that have been written to the integrity protected area,
+    /// protected by an ephemeral encryption key.
+    mirror_range: PartitionRange,
+    /// The LBA range of the integrity area that contains the hashes of the mirror region.
+    mirror_integrity_range: PartitionRange,
+    /// The in-memory crypt list that tracks which sectors have been written to the
+    /// mirror region. Each bit represents a sector.
     crypt_list: RwLock<Vec<u8>>,
 }
 
@@ -329,31 +350,35 @@ impl IntegrityDisk {
             return None;
         }
 
-        // The scratch area is mirror of the data area that contains encrypted data that has been
+        // The mirror of the data area that contains encrypted data that has been
         // written to the disk. This immediately follows the integrity partition.
-        let eow_scratch_first_lba = integrity_range.unwrap().1 + 1;
-        let eow_scratch_last_lba =
-            eow_scratch_first_lba + metadata.0.end_lba - metadata.0.start_lba;
+        let mirror_range = PartitionRange {
+            first_lba: integrity_range.unwrap().1 + 1,
+            last_lba: integrity_range.unwrap().1 + 1 + (metadata.0.last_lba - metadata.0.first_lba),
+        };
 
-        // The eow integrity area contains the hashes of the mirror region.
-        let eow_integrity_first_lba = eow_scratch_last_lba + 1;
-        let eow_integrity_last_lba =
-            eow_integrity_first_lba + (integrity_range.unwrap().1 - integrity_range.unwrap().0);
+        // The mirror integrity area contains the hashes of the mirror region.
+        let mirror_integrity_range = PartitionRange {
+            first_lba: mirror_range.last_lba + 1,
+            last_lba: mirror_range.last_lba
+                + 1
+                + (integrity_range.unwrap().1 - integrity_range.unwrap().0),
+        };
 
         // Allocate an in-memory crypt list for the ephemeral writes. Each bit represents a sector.
-        let data_area_size_sectors = metadata.0.end_lba - metadata.0.start_lba + 1;
+        let data_area_size_sectors = metadata.0.last_lba - metadata.0.first_lba + 1;
         let crypt_list_size = (data_area_size_sectors as usize + 7) / 8;
         tracing::info!("Reserving crypt list of size {:#x} bytes", crypt_list_size);
         let crypt_list = RwLock::new(vec![0u8; crypt_list_size]);
 
         Some(Self {
-            first_lba: integrity_range.unwrap().0,
-            last_lba: integrity_range.unwrap().1,
+            integrity_partition: PartitionRange {
+                first_lba: integrity_range.unwrap().0,
+                last_lba: integrity_range.unwrap().1,
+            },
             metadata: metadata.0,
-            eow_scratch_first_lba,
-            eow_scratch_last_lba,
-            eow_integrity_first_lba,
-            eow_integrity_last_lba,
+            mirror_range,
+            mirror_integrity_range,
             crypt_list,
         })
     }
@@ -388,11 +413,11 @@ impl IntegrityDisk {
     ) -> io::Result<()> {
         // Make sure the LBA is within range
         if !encrypted {
-            if (lba < self.metadata.start_lba) || (lba > self.metadata.end_lba) {
+            if (lba < self.metadata.first_lba) || (lba > self.metadata.last_lba) {
                 return Ok(());
             }
         } else {
-            if (lba < self.eow_scratch_first_lba) || (lba > self.eow_scratch_last_lba) {
+            if (lba < self.mirror_range.first_lba) || (lba > self.mirror_range.last_lba) {
                 // Encrypted sectors must be within this range
                 tracing::error!("Invalid LBA provided for encrypted sector read: {:#x}", lba);
                 return Err(io::Error::new(
@@ -417,7 +442,7 @@ impl IntegrityDisk {
                 tracing::error!(
                     "Integrity check failed for encrypted sector {:#x} = {:#x}, sector_digest {:#x?}, expected_digest {:#x?}",
                     lba,
-                    lba - self.eow_scratch_first_lba + self.metadata.start_lba,
+                    lba - self.mirror_range.first_lba + self.metadata.first_lba,
                     sector_digest,
                     expected_digest
                 );
@@ -433,9 +458,9 @@ impl IntegrityDisk {
     fn hash_block_to_lba(&self, hash_block: u64, encrypted: bool) -> u64 {
         // The LBA of the hash block
         let integrity_first_lba = if !encrypted {
-            self.first_lba
+            self.integrity_partition.first_lba
         } else {
-            self.eow_integrity_first_lba
+            self.mirror_integrity_range.first_lba
         };
         let hash_block_lba = integrity_first_lba
             + 1
@@ -550,11 +575,11 @@ impl IntegrityDisk {
     }
 
     async fn get_plain_expected_digest(&self, disk: &Disk, lba: u64) -> io::Result<Vec<u8>> {
-        if (lba < self.metadata.start_lba) || (lba > self.metadata.end_lba) {
+        if (lba < self.metadata.first_lba) || (lba > self.metadata.last_lba) {
             panic!("IntegrityDisk::get_expected_digest called with invalid LBA");
         }
         // Index of the hash into the leaf hash array
-        let hash_index = lba - self.metadata.start_lba;
+        let hash_index = lba - self.metadata.first_lba;
         // The index of the block containing the hash index
         let hash_block =
             (hash_index * self.metadata.hash_size_bytes as u64) / self.metadata.block_size as u64;
@@ -563,10 +588,10 @@ impl IntegrityDisk {
             "Reading integrity block {:#x}, size {:#x}, offset from start lba {:#x}",
             hash_block,
             self.metadata.block_size,
-            self.hash_block_to_lba(hash_block, false) - self.first_lba
+            self.hash_block_to_lba(hash_block, false) - self.integrity_partition.first_lba
         );*/
         let hash_block_lba = self.hash_block_to_lba(hash_block, false);
-        if hash_block_lba > self.last_lba {
+        if hash_block_lba > self.integrity_partition.last_lba {
             panic!("IntegrityDisk::get_expected_digest called with invalid LBA");
         }
         // Read the integrity sector from the block cache.
@@ -587,11 +612,11 @@ impl IntegrityDisk {
     }
 
     async fn get_encrypted_expected_digest(&self, disk: &Disk, lba: u64) -> io::Result<Vec<u8>> {
-        if (lba < self.eow_scratch_first_lba) || (lba > self.eow_scratch_last_lba) {
+        if (lba < self.mirror_range.first_lba) || (lba > self.mirror_range.last_lba) {
             panic!("IntegrityDisk::get_expected_digest called with invalid encrypted LBA");
         }
         // Index of the hash into the leaf hash array
-        let hash_index = lba - self.eow_scratch_first_lba;
+        let hash_index = lba - self.mirror_range.first_lba;
         // The index of the block containing the hash index
         let hash_block =
             (hash_index * self.metadata.hash_size_bytes as u64) / self.metadata.block_size as u64;
@@ -600,10 +625,10 @@ impl IntegrityDisk {
             "Reading integrity block {:#x}, size {:#x}, offset from start lba {:#x}",
             hash_block,
             self.metadata.block_size,
-            self.hash_block_to_lba(hash_block, true) - self.first_lba
+            self.hash_block_to_lba(hash_block, true) - self.integrity_partition.first_lba
         );*/
         let hash_block_lba = self.hash_block_to_lba(hash_block, true);
-        if hash_block_lba > self.eow_integrity_last_lba {
+        if hash_block_lba > self.mirror_integrity_range.last_lba {
             panic!("IntegrityDisk::get_expected_digest called with invalid LBA");
         }
         // Read the integrity sector from the block cache
@@ -630,12 +655,12 @@ impl IntegrityDisk {
         let crypt_list = self.crypt_list.read().unwrap();
 
         for current_lba in lba..=(lba + sector_count) {
-            if current_lba < self.metadata.start_lba || current_lba > self.metadata.end_lba {
+            if current_lba < self.metadata.first_lba || current_lba > self.metadata.last_lba {
                 is_plaintext = true;
                 continue;
             }
-            let crypt_list_index = (current_lba - self.metadata.start_lba) / 8;
-            let crypt_list_bit = (current_lba - self.metadata.start_lba) % 8;
+            let crypt_list_index = (current_lba - self.metadata.first_lba) / 8;
+            let crypt_list_bit = (current_lba - self.metadata.first_lba) % 8;
             if (crypt_list[crypt_list_index as usize] & (1 << crypt_list_bit)) != 0 {
                 // The sector is encrypted
                 is_encrypted = true;
@@ -648,19 +673,19 @@ impl IntegrityDisk {
     }
 
     fn get_filtered_lba(&self, lba: u64) -> u64 {
-        if lba < self.metadata.start_lba || lba > self.metadata.end_lba {
+        if lba < self.metadata.first_lba || lba > self.metadata.last_lba {
             return lba;
         }
 
         let crypt_list = self.crypt_list.read().unwrap();
-        let crypt_list_index = (lba - self.metadata.start_lba) / 8;
-        let crypt_list_bit = (lba - self.metadata.start_lba) % 8;
+        let crypt_list_index = (lba - self.metadata.first_lba) / 8;
+        let crypt_list_bit = (lba - self.metadata.first_lba) % 8;
 
         if (crypt_list[crypt_list_index as usize] & (1 << crypt_list_bit)) == 0 {
             // The sector is not encrypted, so return the original LBA
             lba
         } else {
-            lba - self.metadata.start_lba + self.eow_scratch_first_lba
+            lba - self.metadata.first_lba + self.mirror_range.first_lba
         }
     }
 
@@ -756,8 +781,8 @@ impl IntegrityDisk {
         }
 
         // Make sure the full range fits within the data partition
-        if lba < self.metadata.start_lba
-            || lba + buffers.len() as u64 / SECTOR_SIZE as u64 > self.metadata.end_lba
+        if lba < self.metadata.first_lba
+            || lba + buffers.len() as u64 / SECTOR_SIZE as u64 > self.metadata.last_lba
         {
             return Ok(true);
         }
@@ -765,13 +790,13 @@ impl IntegrityDisk {
         // Mark each sector as encrypted
         let num_sectors = buffers.len() / SECTOR_SIZE as usize;
         for i in 0..num_sectors {
-            let lba_offset = lba - self.metadata.start_lba;
+            let lba_offset = lba - self.metadata.first_lba;
             let crypt_list_index = (lba_offset + i as u64) / 8;
             let crypt_list_bit = (lba_offset + i as u64) % 8;
             self.crypt_list.write().unwrap()[crypt_list_index as usize] |= 1 << crypt_list_bit;
         }
 
-        let dest_lba = lba - self.metadata.start_lba + self.eow_scratch_first_lba;
+        let dest_lba = lba - self.metadata.first_lba + self.mirror_range.first_lba;
         disk.write_vectored(buffers, dest_lba, fua)
             .await
             .map_err(|_| DiskError::IntegrityError)?;
@@ -788,7 +813,7 @@ impl IntegrityDisk {
 
             // Amend the hash block with the new hash
             // Index of the hash into the leaf hash array
-            let hash_index = dest_lba + i as u64 - self.eow_scratch_first_lba;
+            let hash_index = dest_lba + i as u64 - self.mirror_range.first_lba;
             // The index of the block containing the hash index
             let hash_block = (hash_index * self.metadata.hash_size_bytes as u64)
                 / self.metadata.block_size as u64;
