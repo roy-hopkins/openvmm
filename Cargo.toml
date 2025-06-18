@@ -466,6 +466,7 @@ libtest-mimic = "0.8"
 linkme = "0.3.9"
 log = "0.4"
 loom = "0.7.2"
+lru = "0.14.0"
 macaddr = "1.0"
 mbrman = "0.5"
 mimalloc = { version = "0.1.39", default-features = false }

@@ -12,12 +12,12 @@ use guestmem::GuestMemory;
 use guestmem::MemoryRead;
 use guestmem::MemoryWrite;
 use guid::Guid;
+use lru::LruCache;
 use openssl::hash::MessageDigest;
 use openssl::hash::hash;
 use parking_lot::Mutex;
 use scsi_buffers::OwnedRequestBuffers;
 use scsi_buffers::RequestBuffers;
-use std::collections::VecDeque;
 use std::io;
 use std::sync::RwLock;
 use zerocopy::FromBytes;
@@ -28,22 +28,24 @@ struct BlockCacheEntry {
     verified: bool,
     buffer: Vec<u8>,
 }
+
 struct BlockCache {
     cache_size: usize,
     block_size: usize,
-    cache: VecDeque<BlockCacheEntry>,
+    cache: Option<LruCache<u64, BlockCacheEntry>>,
 }
 
 static BLOCK_CACHE: Mutex<BlockCache> = Mutex::new(BlockCache {
     cache_size: 0,
     block_size: 0,
-    cache: VecDeque::new(),
+    cache: None,
 });
 impl BlockCache {
     fn initialize(cache_size: usize, block_size: usize) {
         let mut block_cache = BLOCK_CACHE.lock();
         block_cache.cache_size = cache_size;
         block_cache.block_size = block_size;
+        block_cache.cache = Some(LruCache::unbounded());
     }
 
     async fn fetch(
@@ -52,15 +54,15 @@ impl BlockCache {
         lba: u64,
         buffer: &mut [u8],
     ) -> io::Result<bool> {
-        if let Some(entry) = BLOCK_CACHE
-            .lock()
-            .cache
-            .iter()
-            .find(|entry| entry.lba == lba)
-        {
+        // Check if the block is already in the cache
+        if let Some(entry) = BLOCK_CACHE.lock().cache.as_mut().unwrap().get(&lba) {
             buffer.copy_from_slice(&entry.buffer);
+            //tracing::info!("Cache hit: {:#x}", lba);
             return Ok(entry.verified);
         }
+
+        //tracing::info!("Cache miss: {:#x}", lba);
+
         // If not found in cache, read from disk
         Self::read_lba(disk, integrity, lba, buffer).await?;
         {
@@ -73,7 +75,7 @@ impl BlockCache {
                 buffer: buffer.to_vec(),
             };
 
-            lock.cache.push_back(new_entry);
+            lock.cache.as_mut().unwrap().put(lba, new_entry);
         }
         Self::flush(disk, integrity).await?;
 
@@ -85,13 +87,20 @@ impl BlockCache {
 
         {
             let mut lock = BLOCK_CACHE.lock();
-            while lock.cache.len() > lock.cache_size {
-                // Remove the oldest entry if cache is full
-                if let Some(entry) = lock.cache.pop_front() {
+            let cache_size = lock.cache_size;
+            let cache = lock.cache.as_mut().unwrap();
+            let mut purge_count = if cache.len() > cache_size {
+                cache.len() - cache_size
+            } else {
+                0
+            };
+            while purge_count > 0 {
+                if let Some((_, entry)) = cache.pop_lru() {
                     if entry.dirty {
                         to_write.push(entry);
                     }
                 }
+                purge_count -= 1;
             }
         }
 
@@ -111,7 +120,7 @@ impl BlockCache {
     ) -> io::Result<()> {
         let block_size = {
             let mut lock = BLOCK_CACHE.lock();
-            if let Some(entry) = lock.cache.iter_mut().find(|entry| entry.lba == lba) {
+            if let Some(entry) = lock.cache.as_mut().unwrap().get_mut(&lba) {
                 entry
                     .buffer
                     .splice(offs..(offs + buffer.len()), buffer.iter().cloned());
@@ -131,7 +140,7 @@ impl BlockCache {
             let mut lock = BLOCK_CACHE.lock();
 
             // Check the cache again to see if it was populated when the lock was released
-            if let Some(entry) = lock.cache.iter_mut().find(|entry| entry.lba == lba) {
+            if let Some(entry) = lock.cache.as_mut().unwrap().get_mut(&lba) {
                 entry
                     .buffer
                     .splice(offs..(offs + buffer.len()), buffer.iter().cloned());
@@ -149,7 +158,7 @@ impl BlockCache {
                 verified: false,
                 buffer: block.to_vec(),
             };
-            lock.cache.push_back(new_entry);
+            lock.cache.as_mut().unwrap().put(lba, new_entry);
         }
         Self::flush(disk, integrity).await?;
         Ok(())
@@ -158,7 +167,7 @@ impl BlockCache {
     fn set_verified(lba: u64) {
         {
             let mut lock = BLOCK_CACHE.lock();
-            if let Some(entry) = lock.cache.iter_mut().find(|entry| entry.lba == lba) {
+            if let Some(entry) = lock.cache.as_mut().unwrap().get_mut(&lba) {
                 entry.verified = true;
             }
         };
@@ -419,7 +428,7 @@ impl IntegrityDisk {
 
         // Initialize the block cache
         //let cache_size = (1 * 1024 * 1024) / block_size;
-        let cache_size = (1 * 128 * 1024) / block_size;
+        let cache_size = (1 * 1024 * 1024) / block_size;
         BlockCache::initialize(cache_size, block_size);
 
         // Metadata checks - only support sha256 and 512 byte block size for now.
@@ -817,18 +826,17 @@ impl IntegrityDisk {
                     )
                     .map_err(|_| DiskError::IntegrityError)?;
                 writer.write(&filter_buffer).expect("Failed to write");
-
-                // Check the integrity of the sector. This must be calculated on the
-                // plaintext data for encrypted sectors.
-                self.check_integrity(
-                    disk,
-                    &filter_buffer,
-                    source_lba + offs as u64 / SECTOR_SIZE as u64,
-                    encrypted,
-                )
-                .await
-                .map_err(|_| DiskError::IntegrityError)?;
             }
+            // Check the integrity of the sector. This must be calculated on the
+            // plaintext data for encrypted sectors.
+            self.check_integrity(
+                disk,
+                &filter_buffer,
+                source_lba + offs as u64 / SECTOR_SIZE as u64,
+                encrypted,
+            )
+            .await
+            .map_err(|_| DiskError::IntegrityError)?;
         }
         Ok(())
     }

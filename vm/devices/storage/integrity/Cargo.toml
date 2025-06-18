@@ -18,6 +18,7 @@ openssl.workspace = true
 parking_lot.workspace = true
 block_crypto.workspace = true
 getrandom.workspace = true
+lru.workspace = true
 
 [dev-dependencies]
 disk_prwrap.workspace = true
