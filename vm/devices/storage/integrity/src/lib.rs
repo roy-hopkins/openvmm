@@ -409,18 +409,13 @@ impl IntegrityDisk {
             }
         }
         if integrity_range.is_none() {
-            tracing::info!("Could not find required partition for integrity checking");
+            tracing::info!("Could not find integrity partition");
             return None;
         }
+        let integrity_range = integrity_range.unwrap();
 
         // Read the metadata from the integrity partition
-        if block_on(Self::read_lba(
-            disk,
-            integrity_range.unwrap().0,
-            &mut buffer,
-        ))
-        .is_err()
-        {
+        if block_on(Self::read_lba(disk, integrity_range.0, &mut buffer)).is_err() {
             return None;
         }
         let metadata = IntegrityMetadata::read_from_prefix(&buffer[..]).ok()?;
@@ -440,16 +435,14 @@ impl IntegrityDisk {
         // The mirror of the data area that contains encrypted data that has been
         // written to the disk. This immediately follows the integrity partition.
         let mirror_range = PartitionRange {
-            first_lba: integrity_range.unwrap().1 + 1,
-            last_lba: integrity_range.unwrap().1 + 1 + (metadata.0.last_lba - metadata.0.first_lba),
+            first_lba: integrity_range.1 + 1,
+            last_lba: integrity_range.1 + 1 + (metadata.0.last_lba - metadata.0.first_lba),
         };
 
         // The mirror integrity area contains the hashes of the mirror region.
         let mirror_integrity_range = PartitionRange {
             first_lba: mirror_range.last_lba + 1,
-            last_lba: mirror_range.last_lba
-                + 1
-                + (integrity_range.unwrap().1 - integrity_range.unwrap().0),
+            last_lba: mirror_range.last_lba + 1 + (integrity_range.1 - integrity_range.0),
         };
 
         // Allocate an in-memory crypt list for the ephemeral writes. Each bit represents a sector.
@@ -467,8 +460,8 @@ impl IntegrityDisk {
 
         Some(Self {
             integrity_partition: PartitionRange {
-                first_lba: integrity_range.unwrap().0,
-                last_lba: integrity_range.unwrap().1,
+                first_lba: integrity_range.0,
+                last_lba: integrity_range.1,
             },
             metadata: metadata.0,
             mirror_range,
@@ -670,7 +663,10 @@ impl IntegrityDisk {
 
     async fn get_plain_expected_digest(&self, disk: &Disk, lba: u64) -> io::Result<Vec<u8>> {
         if (lba < self.metadata.first_lba) || (lba > self.metadata.last_lba) {
-            panic!("IntegrityDisk::get_expected_digest called with invalid LBA");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IntegrityDisk::get_expected_digest called with invalid LBA",
+            ));
         }
         // Index of the hash into the leaf hash array
         let hash_index = lba - self.metadata.first_lba;
@@ -686,7 +682,10 @@ impl IntegrityDisk {
         );*/
         let hash_block_lba = self.hash_block_to_lba(hash_block, false);
         if hash_block_lba > self.integrity_partition.last_lba {
-            panic!("IntegrityDisk::get_expected_digest called with invalid LBA");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IntegrityDisk::get_expected_digest called with invalid LBA",
+            ));
         }
         // Read the integrity sector from the block cache.
         let mut buffer = vec![0u8; self.metadata.block_size as usize];
@@ -707,7 +706,10 @@ impl IntegrityDisk {
 
     async fn get_encrypted_expected_digest(&self, disk: &Disk, lba: u64) -> io::Result<Vec<u8>> {
         if (lba < self.mirror_range.first_lba) || (lba > self.mirror_range.last_lba) {
-            panic!("IntegrityDisk::get_expected_digest called with invalid encrypted LBA");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IntegrityDisk::get_expected_digest called with invalid encrypted LBA",
+            ));
         }
         // Index of the hash into the leaf hash array
         let hash_index = lba - self.mirror_range.first_lba;
@@ -723,7 +725,10 @@ impl IntegrityDisk {
         );*/
         let hash_block_lba = self.hash_block_to_lba(hash_block, true);
         if hash_block_lba > self.mirror_integrity_range.last_lba {
-            panic!("IntegrityDisk::get_expected_digest called with invalid LBA");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IntegrityDisk::get_expected_digest called with invalid LBA",
+            ));
         }
         // Read the integrity sector from the block cache
         let mut buffer = vec![0u8; self.metadata.block_size as usize];
@@ -748,7 +753,7 @@ impl IntegrityDisk {
         // Check if any of the sectors in the range are encrypted
         let crypt_list = self.crypt_list.read().unwrap();
 
-        for current_lba in lba..=(lba + sector_count) {
+        for current_lba in lba..(lba + sector_count) {
             if current_lba < self.metadata.first_lba || current_lba > self.metadata.last_lba {
                 is_plaintext = true;
                 continue;
@@ -813,7 +818,12 @@ impl IntegrityDisk {
         for offs in (0..size).step_by(SECTOR_SIZE as usize) {
             let sector = buffers.subrange(offs, SECTOR_SIZE as usize);
             let mut reader = sector.reader();
-            reader.read(&mut filter_buffer).expect("Failed to read");
+            reader.read(&mut filter_buffer).map_err(|e| {
+                DiskError::Io(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("Failed to read sector buffer during integrity check: {}", e),
+                ))
+            })?;
 
             // If this is the encrypted region then decrypt the data
             if encrypted {
@@ -825,7 +835,12 @@ impl IntegrityDisk {
                         &mut filter_buffer,
                     )
                     .map_err(|_| DiskError::IntegrityError)?;
-                writer.write(&filter_buffer).expect("Failed to write");
+                writer.write(&filter_buffer).map_err(|e| {
+                    DiskError::Io(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("Failed to write decrypted buffer: {}", e),
+                    ))
+                })?;
             }
             // Check the integrity of the sector. This must be calculated on the
             // plaintext data for encrypted sectors.
@@ -937,7 +952,12 @@ impl IntegrityDisk {
             let mut digest_buffer = vec![0; SECTOR_SIZE];
             let sector = buffers.subrange(i * SECTOR_SIZE, SECTOR_SIZE as usize);
             let mut reader = sector.reader();
-            reader.read(&mut digest_buffer).expect("Failed to read");
+            reader.read(&mut digest_buffer).map_err(|e| {
+                DiskError::Io(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("Failed to read sector buffer for hash calculation: {}", e),
+                ))
+            })?;
 
             let sector_digest = hash(MessageDigest::sha256(), digest_buffer.as_mut_slice())
                 .map_err(|_| DiskError::IntegrityError)?;
