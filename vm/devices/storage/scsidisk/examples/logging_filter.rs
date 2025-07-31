@@ -1,9 +1,9 @@
 // Example implementation of a simple logging filter
 // This would typically be in a separate module or crate
 
-use crate::{DiskFilter, SimpleDiskFilter};
 use async_trait::async_trait;
 use disk_backend::{Disk, DiskError};
+use disk_filter::{DiskFilter, SimpleDiskFilter};
 use scsi_buffers::RequestBuffers;
 
 /// A simple logging filter that logs all read and write operations

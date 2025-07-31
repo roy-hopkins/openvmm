@@ -6,19 +6,34 @@ This document describes the refactored generic filtering system for `SimpleScsiD
 
 The `SimpleScsiDisk` now supports a generic filtering interface that allows multiple filters to be applied to disk read and write operations. This replaces the previous single `IntegrityDisk` integration with a flexible system that can support various types of filters.
 
+The filtering system is implemented in the separate `disk_filter` crate, providing a reusable interface for any storage system.
+
+## Crate Structure
+
+### disk_filter crate
+- Location: `vm/devices/storage/disk_filter`
+- Provides the core `DiskFilter` and `SimpleDiskFilter` traits
+- Optional integration with `IntegrityDisk` via the "integrity" feature
+- Can be used by any storage implementation, not just SCSI disks
+
+### scsidisk crate
+- Uses `disk_filter` with the "integrity" feature enabled
+- Automatically adds `IntegrityDisk` as a filter when detected
+- Provides methods for managing filters on SCSI disks
+
 ## Core Components
 
-### DiskFilter Trait
+### DiskFilter Trait (from disk_filter crate)
 
 ```rust
-#[async_trait::async_trait]
+#[async_trait]
 pub trait DiskFilter: Send + Sync {
     async fn filter_read(&self, disk: &Disk, buffers: &RequestBuffers<'_>, lba: u64, size: usize) -> Result<(), DiskError>;
     async fn filter_write(&self, disk: &Disk, buffers: &RequestBuffers<'_>, lba: u64, fua: bool) -> Result<bool, DiskError>;
 }
 ```
 
-### SimpleDiskFilter Trait
+### SimpleDiskFilter Trait (from disk_filter crate)
 
 A convenience trait for creating simple filters:
 
@@ -67,11 +82,14 @@ disk.clear_filters();
 ### Creating Custom Filters
 
 ```rust
+use disk_filter::{DiskFilter, SimpleDiskFilter};
+use async_trait::async_trait;
+
 struct MyCustomFilter {
     key: [u8; 32],
 }
 
-#[async_trait::async_trait]
+#[async_trait]
 impl DiskFilter for MyCustomFilter {
     async fn filter_read(&self, disk: &Disk, buffers: &RequestBuffers<'_>, lba: u64, size: usize) -> Result<(), DiskError> {
         // Process read data (e.g., decrypt)

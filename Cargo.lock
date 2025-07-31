@@ -1260,6 +1260,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk_filter"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "disk_backend",
+ "integrity",
+ "scsi_buffers",
+]
+
+[[package]]
 name = "disk_get_vmgs"
 version = "0.0.0"
 dependencies = [
@@ -6145,6 +6155,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "disk_backend",
+ "disk_filter",
  "disk_prwrap",
  "futures",
  "getrandom 0.3.2",

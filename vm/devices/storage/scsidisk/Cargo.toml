@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 disk_backend.workspace = true
+disk_filter = { workspace = true, features = ["integrity"] }
 scsi_buffers.workspace = true
 scsi_core.workspace = true
 scsi_defs.workspace = true
