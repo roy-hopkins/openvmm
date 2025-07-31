@@ -7,7 +7,9 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 disk_backend.workspace = true
+disk_filter.workspace = true
 scsi_buffers.workspace = true
 guestmem.workspace = true
 guid = { workspace = true, features = ["mesh", "inspect"] }

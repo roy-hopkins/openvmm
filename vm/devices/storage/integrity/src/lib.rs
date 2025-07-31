@@ -4,9 +4,11 @@
 #![expect(missing_docs)]
 #![forbid(unsafe_code)]
 
+use async_trait::async_trait;
 use block_crypto::XtsAes256;
 use disk_backend::Disk;
 use disk_backend::DiskError;
+use disk_filter::{DiskFilter, SimpleDiskFilter};
 use futures::executor::block_on;
 use guestmem::GuestMemory;
 use guestmem::MemoryRead;
@@ -985,3 +987,30 @@ impl IntegrityDisk {
         Ok(false)
     }
 }
+
+/// Implement the DiskFilter trait for IntegrityDisk
+#[async_trait]
+impl DiskFilter for IntegrityDisk {
+    async fn filter_read(
+        &self,
+        disk: &Disk,
+        buffers: &RequestBuffers<'_>,
+        lba: u64,
+        size: usize,
+    ) -> Result<(), DiskError> {
+        self.filter_read(disk, buffers, lba, size).await
+    }
+
+    async fn filter_write(
+        &self,
+        disk: &Disk,
+        buffers: &RequestBuffers<'_>,
+        lba: u64,
+        fua: bool,
+    ) -> Result<bool, DiskError> {
+        self.filter_write(disk, buffers, lba, fua).await
+    }
+}
+
+/// Implement SimpleDiskFilter for IntegrityDisk for convenience
+impl SimpleDiskFilter for IntegrityDisk {}

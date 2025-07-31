@@ -1265,7 +1265,6 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "disk_backend",
- "integrity",
  "scsi_buffers",
 ]
 
@@ -3527,8 +3526,10 @@ dependencies = [
 name = "integrity"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "block_crypto",
  "disk_backend",
+ "disk_filter",
  "disk_prwrap",
  "futures",
  "getrandom 0.3.2",

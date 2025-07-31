@@ -14,9 +14,6 @@ use async_trait::async_trait;
 use disk_backend::{Disk, DiskError};
 use scsi_buffers::RequestBuffers;
 
-#[cfg(feature = "integrity")]
-use integrity::IntegrityDisk;
-
 /// Trait for disk read/write filters that can be applied to SCSI disk operations.
 /// Filters are applied in the order they are added to the disk.
 ///
@@ -97,32 +94,3 @@ pub trait SimpleDiskFilter: DiskFilter + 'static {
         Box::new(self)
     }
 }
-
-/// Implement the DiskFilter trait for IntegrityDisk when the integrity feature is enabled
-#[cfg(feature = "integrity")]
-#[async_trait]
-impl DiskFilter for IntegrityDisk {
-    async fn filter_read(
-        &self,
-        disk: &Disk,
-        buffers: &RequestBuffers<'_>,
-        lba: u64,
-        size: usize,
-    ) -> Result<(), DiskError> {
-        self.filter_read(disk, buffers, lba, size).await
-    }
-
-    async fn filter_write(
-        &self,
-        disk: &Disk,
-        buffers: &RequestBuffers<'_>,
-        lba: u64,
-        fua: bool,
-    ) -> Result<bool, DiskError> {
-        self.filter_write(disk, buffers, lba, fua).await
-    }
-}
-
-/// Implement SimpleDiskFilter for IntegrityDisk for convenience when the integrity feature is enabled
-#[cfg(feature = "integrity")]
-impl SimpleDiskFilter for IntegrityDisk {}

@@ -8,11 +8,9 @@ rust-version.workspace = true
 
 [features]
 default = []
-integrity = ["dep:integrity"]
 
 [dependencies]
 disk_backend.workspace = true
 scsi_buffers.workspace = true
 
 async-trait.workspace = true
-integrity = { workspace = true, optional = true }
