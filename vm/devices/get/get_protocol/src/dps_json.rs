@@ -131,8 +131,11 @@ pub enum GuestStateEncryptionPolicy {
     /// be used if GspKey is unavailable unless strict encryption policy is
     /// enabled. Fails if the data cannot be encrypted.
     GspKey,
-    /// Use hardware sealing
-    // TODO: update this doc comment once hardware sealing is implemented
+    /// Seal and unseal the VMGS data encryption key (DEK) using
+    /// hardware-derived keys only, without any remote attestation (SKR),
+    /// GSP, or key protector. Requires a TEE that supports
+    /// `get_derived_key`. The DEK is sealed into `HW_KEY_PROTECTOR` on
+    /// first boot and unsealed on subsequent boots.
     HardwareSealing,
 }
 

@@ -1520,6 +1520,9 @@ async fn new_underhill_vm(
                 GuestStateEncryptionPolicyCli::GspById => GuestStateEncryptionPolicy::GspById,
                 GuestStateEncryptionPolicyCli::GspKey => GuestStateEncryptionPolicy::GspKey,
                 GuestStateEncryptionPolicyCli::None => GuestStateEncryptionPolicy::None,
+                GuestStateEncryptionPolicyCli::HardwareSealing => {
+                    GuestStateEncryptionPolicy::HardwareSealing
+                }
             };
         }
 

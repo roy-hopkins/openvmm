@@ -84,6 +84,8 @@ pub enum GuestStateEncryptionPolicy {
     GspById(bool),
     /// Prefer (or require, if strict) GspKey.
     GspKey(bool),
+    /// Seal the VMGS DEK using hardware-derived keys only.
+    HardwareSealing(bool),
 }
 
 impl GuestStateEncryptionPolicy {
@@ -93,7 +95,8 @@ impl GuestStateEncryptionPolicy {
             GuestStateEncryptionPolicy::Auto => false,
             GuestStateEncryptionPolicy::None(strict)
             | GuestStateEncryptionPolicy::GspById(strict)
-            | GuestStateEncryptionPolicy::GspKey(strict) => *strict,
+            | GuestStateEncryptionPolicy::GspKey(strict)
+            | GuestStateEncryptionPolicy::HardwareSealing(strict) => *strict,
         }
     }
 }

@@ -63,6 +63,7 @@ pub enum GuestStateEncryptionPolicyCli {
     None,
     GspById,
     GspKey,
+    HardwareSealing,
 }
 
 impl FromStr for GuestStateEncryptionPolicyCli {
@@ -74,6 +75,7 @@ impl FromStr for GuestStateEncryptionPolicyCli {
             "NONE" | "1" => Ok(GuestStateEncryptionPolicyCli::None),
             "GSP_BY_ID" | "2" => Ok(GuestStateEncryptionPolicyCli::GspById),
             "GSP_KEY" | "3" => Ok(GuestStateEncryptionPolicyCli::GspKey),
+            "HARDWARE_SEALING" | "4" => Ok(GuestStateEncryptionPolicyCli::HardwareSealing),
             _ => Err(anyhow::anyhow!("Invalid encryption policy: {}", s)),
         }
     }

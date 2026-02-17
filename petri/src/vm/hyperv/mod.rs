@@ -271,6 +271,7 @@ impl PetriVmmBackend for HyperVPetriBackend {
                 GuestStateEncryptionPolicy::None(_) => "NONE",
                 GuestStateEncryptionPolicy::GspById(_) => "GSP_BY_ID",
                 GuestStateEncryptionPolicy::GspKey(_) => "GSP_KEY",
+                GuestStateEncryptionPolicy::HardwareSealing(_) => "HARDWARE_SEALING",
             };
 
             // TODO: Error for non-OpenHCL Hyper-V VMs if not supported

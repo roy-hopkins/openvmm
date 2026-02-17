@@ -115,6 +115,9 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, GuestEmulationDeviceHandle>
             GuestStateEncryptionPolicy::GspKey(_) => {
                 get_protocol::dps_json::GuestStateEncryptionPolicy::GspKey
             }
+            GuestStateEncryptionPolicy::HardwareSealing(_) => {
+                get_protocol::dps_json::GuestStateEncryptionPolicy::HardwareSealing
+            }
         };
 
         let vmgs_disk = if let Some(disk) = vmgs_disk {

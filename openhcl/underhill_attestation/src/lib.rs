@@ -51,6 +51,7 @@ use pal_async::local::LocalDriver;
 use secure_key_release::VmgsEncryptionKeys;
 use static_assertions::const_assert_eq;
 use std::fmt::Debug;
+use tee_call::REPORT_DATA_SIZE;
 use tee_call::TeeCall;
 use thiserror::Error;
 use zerocopy::FromZeros;
@@ -117,6 +118,18 @@ enum GetDerivedKeysError {
     DeriveIngressKey(#[source] crypto::KbkdfError),
     #[error("failed to derive an egress key")]
     DeriveEgressKey(#[source] crypto::KbkdfError),
+    #[error("hardware sealing requires a TEE")]
+    HardwareSealingNoTeeCall,
+    #[error("hardware sealing requires derived key support from the TEE")]
+    HardwareSealingNoDerivedKeySupport,
+    #[error("failed to read hardware key protector for hardware sealing")]
+    HardwareSealingReadKeyProtector(#[source] vmgs::ReadFromVmgsError),
+    #[error("failed to derive hardware keys for hardware sealing")]
+    HardwareSealingDeriveKeys(#[source] hardware_key_sealing::HardwareDerivedKeysError),
+    #[error("failed to get current TCB version for hardware sealing")]
+    HardwareSealingGetTcbVersion(#[source] tee_call::Error),
+    #[error("hardware sealing requires TCB version but TEE returned None")]
+    HardwareSealingNoTcbVersion,
 }
 
 #[derive(Debug, Error)]
@@ -257,7 +270,16 @@ async fn try_unlock_vmgs(
     agent_data: &mut [u8; AGENT_DATA_MAX_SIZE],
     key_protector_by_id: &mut KeyProtectorById,
 ) -> Result<bool, (AttestationErrorInner, bool)> {
-    let skr_response = if let Some(tee_call) = tee_call {
+    let skr_response = if matches!(
+        guest_state_encryption_policy,
+        GuestStateEncryptionPolicy::HardwareSealing
+    ) {
+        tracing::info!(
+            CVM_ALLOWED,
+            "Hardware sealing mode: skipping secure key release"
+        );
+        Ok(VmgsEncryptionKeys::default())
+    } else if let Some(tee_call) = tee_call {
         tracing::info!(CVM_ALLOWED, "Retrieving key-encryption key");
 
         // Retrieve the tenant key via attestation
@@ -691,12 +713,94 @@ async fn get_derived_keys(
         "encryption policy"
     );
 
-    // TODO: implement hardware sealing only
+    // Hardware sealing only: seal/unseal the VMGS DEK using hardware-derived
+    // keys without any remote attestation (SKR), GSP, or key protector.
     if matches!(
         guest_state_encryption_policy,
         GuestStateEncryptionPolicy::HardwareSealing
     ) {
-        todo!("hardware sealing")
+        let tee_call = tee_call.ok_or(GetDerivedKeysError::HardwareSealingNoTeeCall)?;
+        let tee_get_dk = tee_call
+            .supports_get_derived_key()
+            .ok_or(GetDerivedKeysError::HardwareSealingNoDerivedKeySupport)?;
+
+        let key_protector_settings = KeyProtectorSettings {
+            should_write_kp: false,
+            use_gsp_by_id: false,
+            use_hardware_unlock: true,
+            decrypt_gsp_type: GspType::None,
+            encrypt_gsp_type: GspType::None,
+        };
+
+        return if is_encrypted {
+            // Subsequent boot: unseal DEK from the hardware key protector
+            let hardware_key_protector = vmgs::read_hardware_key_protector(vmgs)
+                .await
+                .map_err(GetDerivedKeysError::HardwareSealingReadKeyProtector)?;
+
+            let hardware_derived_keys = HardwareDerivedKeys::derive_key(
+                tee_get_dk,
+                attestation_vm_config,
+                hardware_key_protector.header.tcb_version,
+            )
+            .map_err(GetDerivedKeysError::HardwareSealingDeriveKeys)?;
+
+            let ingress_key = hardware_key_protector
+                .unseal_key(&hardware_derived_keys)
+                .map_err(GetDerivedKeysError::UnsealIngressKeyUsingHardwareDerivedKeys)?;
+
+            tracing::info!(CVM_ALLOWED, "Unsealed VMGS DEK using hardware-only sealing");
+
+            Ok(DerivedKeyResult {
+                derived_keys: Some(Keys {
+                    ingress: ingress_key,
+                    decrypt_egress: None,
+                    encrypt_egress: ingress_key,
+                }),
+                key_protector_settings,
+                gsp_extended_status_flags: GspExtendedStatusFlags::new(),
+            })
+        } else {
+            // First boot: generate a fresh DEK and seal it with hardware-derived keys
+            let current_tcb_version = tee_call
+                .get_attestation_report(&[0u8; REPORT_DATA_SIZE])
+                .map_err(GetDerivedKeysError::HardwareSealingGetTcbVersion)?
+                .tcb_version
+                .ok_or(GetDerivedKeysError::HardwareSealingNoTcbVersion)?;
+
+            let hardware_derived_keys = HardwareDerivedKeys::derive_key(
+                tee_get_dk,
+                attestation_vm_config,
+                current_tcb_version,
+            )
+            .map_err(GetDerivedKeysError::HardwareSealingDeriveKeys)?;
+
+            let mut egress_key = [0u8; AES_GCM_KEY_LENGTH];
+            getrandom::fill(&mut egress_key).expect("rng failure");
+
+            let hardware_key_protector =
+                HardwareKeyProtector::seal_key(&hardware_derived_keys, &egress_key)
+                    .map_err(GetDerivedKeysError::SealEgressKeyUsingHardwareDerivedKeys)?;
+
+            vmgs::write_hardware_key_protector(&hardware_key_protector, vmgs)
+                .await
+                .map_err(GetDerivedKeysError::VmgsWriteHardwareKeyProtector)?;
+
+            tracing::info!(
+                CVM_ALLOWED,
+                "Provisioned VMGS with hardware-only sealed DEK"
+            );
+
+            Ok(DerivedKeyResult {
+                derived_keys: Some(Keys {
+                    ingress: egress_key,
+                    decrypt_egress: None,
+                    encrypt_egress: egress_key,
+                }),
+                key_protector_settings,
+                gsp_extended_status_flags: GspExtendedStatusFlags::new(),
+            })
+        };
     }
 
     let mut key_protector_settings = KeyProtectorSettings {
@@ -2644,6 +2748,114 @@ mod tests {
             false,
             ldriver,
             GuestStateEncryptionPolicy::Auto,
+            true,
+        )
+        .await;
+
+        assert!(result.is_err());
+    }
+
+    #[async_test]
+    async fn init_sec_hardware_sealing_only(driver: DefaultDriver) {
+        let mut vmgs = new_formatted_vmgs().await;
+
+        // No IGVM attest needed for hardware sealing (SKR is skipped)
+        let get_pair = new_test_get(driver, false, None).await;
+
+        let bios_guid = Guid::new_random();
+        let att_cfg = new_attestation_vm_config();
+        let tee = MockTeeCall::new(0x1234);
+
+        assert!(!vmgs.is_encrypted());
+
+        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let res = initialize_platform_security(
+            &get_pair.client,
+            bios_guid,
+            &att_cfg,
+            &mut vmgs,
+            Some(&tee),
+            false,
+            ldriver.clone(),
+            GuestStateEncryptionPolicy::HardwareSealing,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // VMGS is now encrypted with a hardware-sealed DEK
+        assert!(vmgs.is_encrypted());
+        assert!(!hardware_key_protector_is_empty(&mut vmgs).await);
+        // No regular key protector should be written
+        assert!(key_protector_is_empty(&mut vmgs).await);
+        assert!(res.guest_secret_key.is_none());
+
+        // Second boot: unseal from hardware key protector
+        let res = initialize_platform_security(
+            &get_pair.client,
+            bios_guid,
+            &att_cfg,
+            &mut vmgs,
+            Some(&tee),
+            false,
+            ldriver,
+            GuestStateEncryptionPolicy::HardwareSealing,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // VMGS remains encrypted
+        assert!(vmgs.is_encrypted());
+        assert!(res.guest_secret_key.is_none());
+    }
+
+    #[async_test]
+    async fn init_sec_hardware_sealing_no_tee_fails(driver: DefaultDriver) {
+        let mut vmgs = new_formatted_vmgs().await;
+
+        let get_pair = new_test_get(driver, false, None).await;
+
+        let bios_guid = Guid::new_random();
+        let att_cfg = new_attestation_vm_config();
+
+        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let result = initialize_platform_security(
+            &get_pair.client,
+            bios_guid,
+            &att_cfg,
+            &mut vmgs,
+            None, // no TEE
+            false,
+            ldriver,
+            GuestStateEncryptionPolicy::HardwareSealing,
+            true,
+        )
+        .await;
+
+        assert!(result.is_err());
+    }
+
+    #[async_test]
+    async fn init_sec_hardware_sealing_no_derived_key_support_fails(driver: DefaultDriver) {
+        let mut vmgs = new_formatted_vmgs().await;
+
+        let get_pair = new_test_get(driver, false, None).await;
+
+        let bios_guid = Guid::new_random();
+        let att_cfg = new_attestation_vm_config();
+        let tee = MockTeeCallNoGetDerivedKey {};
+
+        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let result = initialize_platform_security(
+            &get_pair.client,
+            bios_guid,
+            &att_cfg,
+            &mut vmgs,
+            Some(&tee),
+            false,
+            ldriver,
+            GuestStateEncryptionPolicy::HardwareSealing,
             true,
         )
         .await;
